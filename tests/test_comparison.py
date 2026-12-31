@@ -192,6 +192,8 @@ def mock_github(
     discover=False,
     denied=None,
     invalid_fork=False,
+    log=LOG,
+    step_name="pytest -q",
 ):
     base = "b" * 40 if rebase else BASE
     requests = []
@@ -300,7 +302,7 @@ def mock_github(
                             "steps": [
                                 {
                                     "number": 1,
-                                    "name": "pytest -q",
+                                    "name": step_name,
                                     "conclusion": outcome,
                                 },
                             ],
@@ -311,7 +313,7 @@ def mock_github(
         if path in {f"/actions/jobs/{job}/logs" for job in (201, 202)}:
             if blocked and str(blocked) in path:
                 return httpx.Response(403, headers={"x-ratelimit-remaining": "0"})
-            return httpx.Response(200, content=LOG + f"\nToken: {TOKEN}\n".encode())
+            return httpx.Response(200, content=log + f"\nToken: {TOKEN}\n".encode())
         pytest.fail(f"Unexpected request path {path}")
 
     return httpx.MockTransport(response), requests
@@ -367,6 +369,44 @@ def test_live_adapter_save_cache_and_offline_cli(tmp_path, monkeypatch):
             )
         if format == "markdown":
             assert "[Job 201]" in rendered.stdout
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error", "failures", "retained"),
+    [
+        ("timed_out", "TimeoutError: exceeded 60s", 1, 1),
+        ("failure", "AssertionError: synthetic mismatch", 20, 16),
+    ],
+)
+def test_retained_step_provenance_is_comparable_and_cached(
+    tmp_path, outcome, error, failures, retained
+):
+    log = (
+        "##[group]Run pytest -q\n##[endgroup]\n"
+        + "".join(
+            f"FAILED tests/synthetic_example.py::test_{index} - {error}\n"
+            for index in range(failures)
+        )
+    ).encode()
+    transport, requests = mock_github(
+        conclusions=(outcome, outcome), log=log, step_name="Run pytest -q"
+    )
+    store = storage.SQLiteStore(tmp_path / "history.sqlite")
+    reports = []
+    with httpx.Client(transport=transport) as client:
+        for _ in range(2):
+            revisions, rows, notes = collect(
+                GitHubClient(client), REPO, [1, 2], store, Redactor(), save=True
+            )
+            reports.append(compare(REPO, [1, 2], revisions, rows, notes)["findings"])
+
+    assert sum(path.endswith("/logs") for path in requests) == 2
+    assert reports[1] == reports[0]
+    assert len(reports[0]) == retained
+    for finding in reports[0]:
+        assert finding["status"] == "shared"
+        assert finding["context"] == "matching_observed_configuration"
+        assert [item["step_number"] for item in finding["occurrences"]] == [1, 1]
 
 
 def test_v2_migration_rebases_pruning_and_repository_isolation(tmp_path, monkeypatch):

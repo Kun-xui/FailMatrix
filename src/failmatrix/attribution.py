@@ -340,25 +340,26 @@ def attribute_failures(
         result = classify_job(
             replace(job, log=api.log_text(raw, status), log_status=status)
         )
-        if (
-            result.evidence_status != "downloaded"
-            or result.category in {None, "unknown"}
-            or any(
-                REDACTED in value
-                for value in (
-                    result.message or "",
-                    result.primary_test_id or "",
-                    result.exception_type or "",
-                    *result.stack_trace,
-                )
-            )
-        ):
+        if result.evidence_status != "downloaded":
             reason = (
                 f"Baseline log evidence is insufficient ({result.evidence_status})."
             )
-            return None, None, " ".join([reason, *notes])
-        excerpt = result.message[:600] if result.message else None
-        return result.fingerprint, excerpt, None
+        elif any(
+            REDACTED in value
+            for value in (
+                result.message or "",
+                result.primary_test_id or "",
+                result.exception_type or "",
+                *result.stack_trace,
+            )
+        ):
+            reason = "Baseline failure evidence was redacted and cannot be compared."
+        elif result.category in {None, "unknown"}:
+            reason = "Baseline log did not contain a classifiable failure."
+        else:
+            excerpt = result.message[:600] if result.message else None
+            return result.fingerprint, excerpt, None
+        return None, None, " ".join([reason, *notes])
 
     def reference(
         run: Run,

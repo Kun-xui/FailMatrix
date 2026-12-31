@@ -27,6 +27,7 @@ from failmatrix.history.models import AttemptRecord, Repository
 
 MAX_PRS = 10
 MAX_OBSERVATIONS = 50_000
+COMPARABLE_FAILURES = frozenset({"failure", "timed_out"})
 
 
 @dataclass(frozen=True)
@@ -97,7 +98,7 @@ def _context(
     if (
         not row.inventory_complete
         or row.attempt_status != "completed"
-        or row.attempt_conclusion not in {"success", "failure"}
+        or row.attempt_conclusion not in {"success", "failure", "timed_out"}
         or row.status != "completed"
         or not all(
             (
@@ -197,9 +198,13 @@ def compare(
     for row in observations:
         if row.fingerprint is None or not in_window(row):
             continue
-        context = (
-            _context(row, row.step, names, outcome="failure") if row.step else None
-        )
+        context = None
+        if (
+            row.step
+            and (outcome := row.conclusion) is not None
+            and outcome in COMPARABLE_FAILURES
+        ):
+            context = _context(row, row.step, names, outcome=outcome)
         key = (row.version, row.fingerprint)
         signature_prs[key].add(row.pr)
         buckets[(*key, context, None if context else row.pr)][row.pr, row.key] = row

@@ -44,6 +44,8 @@ _KNOWN_TOKEN = re.compile(
     # These can end in "-", so no \b follows. Every PyPI token starts with AgE.
     r"|\b(?:pypi-AgE[A-Za-z0-9_-]{16,}"
     r"|glpat-[A-Za-z0-9_-]{20,}(?:(?:\.[0-9a-z]{2})?\.[0-9a-z]{9})?)"
+    # Provider keys have dash/underscore bodies and may end in either.
+    r"|(?<![A-Za-z0-9_-])sk-(?:proj|ant)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"
 )
 _AUTH = re.compile(r"(?i)\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]+")
 _USERINFO = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s?#]+@")
@@ -70,7 +72,7 @@ def _secret_keywords(words: str) -> tuple[str, ...]:
 _SECRET_KEYWORDS = _secret_keywords(_SECRET_WORDS)
 _KNOWN_TOKEN_PREFIXES = tuple(
     "ghp_ gho_ ghu_ ghs_ ghr_ github_pat_ xox AKIA ASIA sk_live_ sk_test_ AIza "
-    "npm_ hf_ eyJ pypi-AgE glpat-".split()
+    "npm_ hf_ eyJ pypi-AgE glpat- sk-proj- sk-ant-".split()
 )
 _LABEL = re.compile(
     rf"(?i)(?<![\w-])((?:[\"']?{_SECRET_NAME}[\"']?)\s*[:=][ \t]*)"

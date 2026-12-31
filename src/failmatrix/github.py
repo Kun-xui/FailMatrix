@@ -767,10 +767,19 @@ class GitHubClient:
                     raise GitHubError(
                         "GitHub did not provide the PR head and base SHAs."
                     )
+        stopped = False
+
+        def collection_stopped() -> bool:
+            nonlocal stopped
+            if not stopped and (reason := self.comparison_limit()) is not None:
+                evidence.notes.append(f"Remaining workflow evidence omitted: {reason}")
+                stopped = True
+            return stopped
+
         remaining = MAX_TOTAL_LOG_BYTES
-        for metadata in runs:
-            run = Run(metadata, [])
-            evidence.runs.append(run)
+        evidence.runs = [Run(metadata, []) for metadata in runs]
+        for run in evidence.runs:
+            metadata = run.metadata
             latest = metadata.get("run_attempt")
             if not is_int(latest) or latest < 1:
                 raise GitHubError("GitHub returned unexpected evidence metadata.")
@@ -783,6 +792,8 @@ class GitHubClient:
             attempts = [target.attempt] if target.attempt else range(1, latest + 1)
             run_path = f"{root}/actions/runs/{metadata['id']}"
             for number in attempts:
+                if collection_stopped():
+                    return evidence
                 path = f"{run_path}/attempts/{number}"
                 jobs: list[dict[str, Any]] = []
                 try:
@@ -791,10 +802,13 @@ class GitHubClient:
                 except GitHubError as error:
                     if not error.partial and error.status not in {403, 404, 410}:
                         raise
-                    evidence.notes.append(
-                        f"Run {metadata['id']} attempt {number}: {error}"
-                    )
+                    if not error.partial or not collection_stopped():
+                        evidence.notes.append(
+                            f"Run {metadata['id']} attempt {number}: {error}"
+                        )
                     if not jobs:
+                        if stopped:
+                            return evidence
                         continue
                 attempt = Attempt(number, attempt_metadata, [])
                 run.attempts.append(attempt)
@@ -818,6 +832,9 @@ class GitHubClient:
                     if remaining <= 0:
                         job.log_status = "budget_exhausted"
                         continue
+                    if collection_stopped():
+                        job.log_status = "unavailable"
+                        continue
                     try:
                         raw, job.log_status, downloaded = self._job_log(
                             root, job, remaining, evidence.notes
@@ -832,7 +849,8 @@ class GitHubClient:
                             raise
                         remaining -= error.downloaded_log_bytes
                         job.log_status = "unavailable"
-                        evidence.notes.append(f"Job {item['id']}: {error}")
+                        if not error.partial or not collection_stopped():
+                            evidence.notes.append(f"Job {item['id']}: {error}")
                         continue
                     remaining -= downloaded
                     job.log = self.log_text(raw, job.log_status)

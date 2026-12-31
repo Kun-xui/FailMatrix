@@ -108,6 +108,49 @@ def test_redactor_removes_bare_package_and_model_tokens(token):
 
 
 @pytest.mark.parametrize(
+    "token",
+    [
+        "sk-proj-" + "AbCdEf0123456789_-" * 2,
+        "sk-ant-api03-" + "AbCdEf0123456789_-" * 2,
+        "sk-proj-" + "AbCdEf0123456789_-" * 2 + "-",
+        "sk-ant-api03-" + "AbCdEf0123456789_-" * 2 + "_",
+    ],
+)
+def test_redactor_removes_bare_llm_api_keys_in_text_and_data(token):
+    redactor = Redactor()
+    assert redactor.text(f'"{token}", then {token}!') == (
+        '"[redacted]", then [redacted]!'
+    )
+    assert redactor.data({"log": [f"before {token} after"]}) == {
+        "log": ["before [redacted] after"]
+    }
+
+
+def test_redactor_removes_bare_llm_api_keys_from_ci_log_text():
+    raw = (
+        "start sk-proj-AbCdEf0123456789AbCdEf0123456789 end\n"
+        "quoted: 'sk-ant-api03-AbCdEf0123456789AbCdEf0123456789'\n"
+    )
+    with httpx.Client() as http:
+        result = GitHubClient(http).log_text(raw.encode(), "complete")
+    assert result == ("start [redacted] end\nquoted: '[redacted]'\n")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "sk-proj-name",
+        "task-ant-colony",
+        "risk-proj-" + "AbCdEf0123456789AbCdEf0123456789",
+        "sk-ant-api03-short",
+        "xsk-proj-" + "AbCdEf0123456789AbCdEf0123456789",
+    ],
+)
+def test_redactor_keeps_short_or_prose_llm_key_lookalikes(value):
+    assert Redactor().text(value) == value
+
+
+@pytest.mark.parametrize(
     "value",
     [
         "pypi-publish and pypi-attestations-with-a-very-long-package-name",

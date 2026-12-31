@@ -486,12 +486,31 @@ def test_a_skipped_baseline_failure_step_cannot_support_a_pass():
     assert verdict.verdict == "inconclusive"
 
 
-def test_redacted_baseline_log_cannot_supply_a_fingerprint_or_excerpt():
+@pytest.mark.parametrize(
+    ("log", "reason"),
+    [
+        ("INFO finished", "Baseline log did not contain a classifiable failure."),
+        ("fatal: unknown", "Baseline log did not contain a classifiable failure."),
+        ("binary\0log", "Baseline log evidence is insufficient (unsupported_content)."),
+    ],
+)
+def test_unusable_baseline_log_explains_why(log, reason):
+    verdict, _ = exercise(jobs=[metadata(200, "failure")], logs={200: log})
+    assert verdict.verdict == "inconclusive"
+    assert verdict.baselines[0].relation == "insufficient_baseline_log"
+    assert verdict.reasons == [reason]
+
+
+@pytest.mark.parametrize("failure", [LOG, "fatal: unknown"])
+def test_redacted_baseline_log_cannot_supply_a_fingerprint_or_excerpt(failure):
     verdict, _ = exercise(
         jobs=[metadata(200, "failure")],
-        logs={200: LOG + " TOKEN=opaque-baseline-secret"},
+        logs={200: failure + " TOKEN=opaque-baseline-secret"},
     )
     assert verdict.verdict == "inconclusive"
+    assert verdict.reasons == [
+        "Baseline failure evidence was redacted and cannot be compared."
+    ]
     assert verdict.baselines[0].fingerprint is None
     assert verdict.baselines[0].excerpt is None
     assert "opaque-baseline-secret" not in str(verdict)

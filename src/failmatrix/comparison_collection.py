@@ -24,7 +24,13 @@ from functools import cache
 from typing import Any
 
 from failmatrix.classification import Classification, Diagnosis
-from failmatrix.comparison import MAX_OBSERVATIONS, LinkedAttempt, Observation, Revision
+from failmatrix.comparison import (
+    COMPARABLE_FAILURES,
+    MAX_OBSERVATIONS,
+    LinkedAttempt,
+    Observation,
+    Revision,
+)
 from failmatrix.github import (
     FAILED,
     MAX_TOTAL_LOG_BYTES,
@@ -359,11 +365,11 @@ def collect(
                             for step in named
                             if step["name"] == diagnosis.failed_step
                         ]
+                        # The diagnosis cap does not invalidate an exact step match.
                         if (
                             len(matches) == 1
-                            and matches[0]["conclusion"] == "failure"
+                            and matches[0]["conclusion"] in COMPARABLE_FAILURES
                             and diagnosis.fingerprint
-                            and not classification.diagnoses_limited
                         ):
                             steps[job_id, diagnosis.fingerprint] = matches[0]["number"]
                 signatures = summary.signatures or ((None, None),)

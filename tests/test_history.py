@@ -194,6 +194,7 @@ def test_prune_preview_and_forget_preserve_undated_other_repository(tmp_path):
         "jobs": 2,
         "attempts": 1,
         "runs": 1,
+        "pr_revisions": 0,
     }
     assert len(store.query()) == 4
     assert store.prune(1767398400000, dry_run=False)["runs"] == 1
@@ -201,6 +202,75 @@ def test_prune_preview_and_forget_preserve_undated_other_repository(tmp_path):
     assert store.forget("OTHER/REPO") == 1
     assert not store.query()
     assert not select(path, "PRAGMA foreign_key_check")
+
+
+def test_prune_counts_revisions_orphaned_by_cascading_deletions(tmp_path):
+    path = tmp_path / "history.sqlite"
+    store = SQLiteStore(path)
+    store.save(REPO, [])
+    # Mixed retained and deleted attempts, including a wholly old run.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute(
+            "INSERT INTO runs(id, repository_id, github_id, created_at) "
+            "VALUES(1, 1, 10, 1), (2, 1, 11, 1)"
+        )
+        db.executemany(
+            "INSERT INTO attempts(id, run_id, number, started_at) VALUES(?, 1, ?, ?)",
+            [(1, 1, 1), (2, 2, 200), (3, 3, None), (4, 4, 1), (5, 5, 1)],
+        )
+        db.execute(
+            "INSERT INTO attempts(id, run_id, number, started_at) VALUES(6, 2, 1, 1)"
+        )
+        db.executemany(
+            """INSERT INTO jobs(attempt_id, github_id, started_at, log_status,
+                                log_scope, evidence_rank)
+               VALUES(?, ?, ?, 'not_requested', 'job', 0)""",
+            [(1, 19, 1), (4, 20, None), (5, 21, 100), (6, 22, 1)],
+        )
+        db.executemany(
+            """INSERT INTO pr_revisions(id, repository_id, number, head_sha,
+                                        base_sha, observed_at, complete)
+               VALUES(?, 1, ?, ?, ?, ?, 0)""",
+            [(n, n, SHA, SHA, 100 if n == 3 else 10) for n in range(1, 9)],
+        )
+        db.executemany(
+            """INSERT INTO pr_attempts(revision_id, attempt_id, provenance, complete)
+               VALUES(?, ?, 'github_pr_reference', 0)""",
+            [(2, 1), (4, 1), (4, 2), (5, 3), (6, 4), (7, 5), (8, 6)],
+        )
+    expected = {"jobs": 2, "attempts": 2, "runs": 1, "pr_revisions": 3}
+    before = path.read_bytes()
+    assert store.prune(100, dry_run=True) == expected
+    assert path.read_bytes() == before
+    assert store.prune(100, dry_run=False) == expected
+    assert select(path, "SELECT id FROM pr_revisions ORDER BY id") == [
+        (3,),
+        (4,),
+        (5,),
+        (6,),
+        (7,),
+    ]
+    assert not select(path, "PRAGMA foreign_key_check")
+    assert store.prune(100, dry_run=True) == {
+        "jobs": 0,
+        "attempts": 0,
+        "runs": 0,
+        "pr_revisions": 0,
+    }
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_prune_legacy_schema_omits_revision_count(tmp_path, monkeypatch, version):
+    migrations = storage._MIGRATIONS
+    monkeypatch.setattr(storage, "_MIGRATIONS", migrations[:version])
+    store = SQLiteStore(tmp_path / "history.sqlite")
+    store.initialize()
+    monkeypatch.setattr(storage, "_MIGRATIONS", migrations)
+    expected = {"jobs": 0, "attempts": 0, "runs": 0}
+    assert store.prune(100, dry_run=True) == expected
+    assert store.prune(100, dry_run=False) == expected
+    assert store.status() == version
 
 
 def test_corruption_foreign_schema_and_failed_migration(tmp_path, monkeypatch):
@@ -373,11 +443,151 @@ def test_cli_routes_filters_and_subcommands_without_implicit_storage(
     assert not SQLiteStore(path).query()
 
 
-@pytest.mark.parametrize("problem", ["unknown", "private", "storage"])
+def ingest_with_history(path):
+    return CliRunner().invoke(
+        cli.app,
+        [
+            "ingest",
+            "--anonymous",
+            "--json",
+            "--save-history",
+            "--history-db",
+            str(path),
+            URL,
+        ],
+    )
+
+
+@pytest.mark.parametrize("empty_sqlite", [False, True])
+def test_empty_history_is_initialized_only_when_saving(
+    tmp_path, monkeypatch, empty_sqlite
+):
+    path = tmp_path / "history.sqlite"
+    path.touch()
+    if empty_sqlite:
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("VACUUM")
+    original = path.read_bytes()
+
+    def repo(self, target):
+        assert path.read_bytes() == original
+        return {
+            "id": 123,
+            "full_name": REPO.slug,
+            "private": False,
+            "visibility": "public",
+        }
+
+    monkeypatch.setattr(cli.GitHubClient, "repository_metadata", repo)
+    monkeypatch.setattr(cli.GitHubClient, "collect", lambda self, target: sample())
+    res = ingest_with_history(path)
+    assert res.exit_code == 0
+    assert len(SQLiteStore(path).query()) == 2
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_history_preflight_defers_migration(tmp_path, monkeypatch, version):
+    path = tmp_path / "history.sqlite"
+    store = SQLiteStore(path)
+    migrations = storage._MIGRATIONS
+    monkeypatch.setattr(storage, "_MIGRATIONS", migrations[:version])
+    store.save(REPO, records())
+    monkeypatch.setattr(storage, "_MIGRATIONS", migrations)
+    original = path.read_bytes()
+
+    def repo(self, target):
+        assert path.read_bytes() == original
+        assert store.status() == version
+        return {
+            "id": 123,
+            "full_name": REPO.slug,
+            "private": False,
+            "visibility": "public",
+        }
+
+    monkeypatch.setattr(cli.GitHubClient, "repository_metadata", repo)
+    monkeypatch.setattr(cli.GitHubClient, "collect", lambda self, target: sample())
+    res = ingest_with_history(path)
+    assert res.exit_code == 0
+    assert store.status() == len(migrations)
+    assert len(store.query()) == 2
+    assert not select(path, "PRAGMA foreign_key_check")
+
+
+def test_empty_history_query_still_requires_initialization(tmp_path):
+    path = tmp_path / "history.sqlite"
+    path.touch()
+    with pytest.raises(HistoryError, match="not a FailMatrix"):
+        SQLiteStore(path).query()
+    assert path.read_bytes() == b""
+
+
+@pytest.mark.parametrize(
+    ("problem", "reason"),
+    [
+        ("corrupt", "unavailable or invalid"),
+        ("foreign", "not a FailMatrix"),
+        ("newer", "newer"),
+        ("dangling_link", "unavailable or invalid"),
+        ("missing_table", "missing"),
+        ("missing_v2_table", "missing"),
+        ("missing_v3_table", "missing"),
+    ],
+)
+def test_invalid_history_stops_ingest_before_github(
+    tmp_path, monkeypatch, problem, reason
+):
+    path = tmp_path / "history.sqlite"
+    if problem == "corrupt":
+        path.write_bytes(b"not sqlite")
+    elif problem == "foreign":
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE unrelated(x)")
+    elif problem == "dangling_link":
+        try:
+            path.symlink_to(tmp_path / "missing.sqlite")
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                pytest.skip("Creating symlinks requires Windows privileges")
+            raise
+    else:
+        SQLiteStore(path).initialize()
+        with closing(sqlite3.connect(path)) as db, db:
+            if problem == "newer":
+                db.execute("PRAGMA user_version=99")
+            else:
+                table = {
+                    "missing_table": "repositories",
+                    "missing_v2_table": "test_reports",
+                    "missing_v3_table": "pr_revisions",
+                }[problem]
+                db.execute(f"ALTER TABLE {table} RENAME TO old_{table}")
+    original = None if path.is_symlink() else path.read_bytes()
+
+    def unexpected(*args):
+        pytest.fail("Invalid history should stop ingest before contacting GitHub")
+
+    monkeypatch.setattr(cli.GitHubClient, "repository_metadata", unexpected)
+    monkeypatch.setattr(cli.GitHubClient, "collect", unexpected)
+    res = ingest_with_history(path)
+    assert res.exit_code == 1
+    assert res.stdout == ""
+    assert "History:" in res.stderr and reason in res.stderr
+    if problem == "dangling_link":
+        assert path.is_symlink() and not path.exists()
+    else:
+        assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("problem", ["unknown", "private", "busy"])
 def test_save_failure_preserves_cli_json_stdout(tmp_path, monkeypatch, problem):
     path = tmp_path / "history.sqlite"
-    if problem == "storage":
-        path.write_bytes(b"foreign file")
+    if problem == "busy":
+
+        def busy(self, repository, records):
+            raise HistoryError("History database is busy. Retry shortly.")
+
+        monkeypatch.setattr(SQLiteStore, "save", busy)
 
     def repo(self, target):
         if problem == "unknown":
@@ -391,24 +601,14 @@ def test_save_failure_preserves_cli_json_stdout(tmp_path, monkeypatch, problem):
 
     monkeypatch.setattr(cli.GitHubClient, "collect", lambda self, target: sample())
     monkeypatch.setattr(cli.GitHubClient, "repository_metadata", repo)
-    res = CliRunner().invoke(
-        cli.app,
-        [
-            "ingest",
-            "--anonymous",
-            "--json",
-            "--save-history",
-            "--history-db",
-            str(path),
-            URL,
-        ],
-    )
+    res = ingest_with_history(path)
     assert res.exit_code == 1
     assert json.loads(res.stdout)["summary"]["failed_check_count"] == 1
     assert "History:" in res.stderr
     assert "unexpected token value" not in res.stderr
-    if problem != "storage":
-        assert not path.exists()
+    if problem == "busy":
+        assert "busy" in res.stderr
+    assert not path.exists()
 
 
 _SIBLING_REDACTED_LOG = (

@@ -163,6 +163,113 @@ def test_attempts_paginate_jobs_and_collect_only_completed_failures():
     assert "incomplete" in evidence.notes[0]
 
 
+@pytest.mark.parametrize("limit", ["request budget", "collection time limit"])
+def test_shared_limit_stops_scheduling_attempts_and_preserves_results(
+    monkeypatch, limit
+):
+    now = 0.0
+    scheduled = []
+    monkeypatch.setattr(github, "COLLECTION_SECONDS", 5)
+    monkeypatch.setattr(github.time, "monotonic", lambda: now)
+
+    def handler(request):
+        nonlocal now
+        path = request.url.path
+        if path.endswith("/runs/10"):
+            return response(run(attempts=5))
+        if path.endswith("/attempts/1"):
+            return response(run())
+        assert path.endswith("/attempts/1/jobs")
+        if limit == "collection time limit":
+            now = 5.0
+        return response({"jobs": [job(20, "success")]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        client = GitHubClient(
+            http, request_budget=3 if limit == "request budget" else None
+        )
+        send = client._send
+
+        def record(url, headers):
+            scheduled.append(url.path.removeprefix(f"{ROOT}/actions/runs/10"))
+            return send(url, headers)
+
+        monkeypatch.setattr(client, "_send", record)
+        evidence = client.collect(Target("org/repo", "run", 10))
+
+    # Count calls to the adapter as well as the requests that reach the transport:
+    # the transport was already quiet after exhaustion.
+    assert scheduled == ["", "/attempts/1", "/attempts/1/jobs"]
+    assert [attempt.number for attempt in evidence.runs[0].attempts] == [1]
+    assert evidence.runs[0].attempts[0].jobs[0].metadata["id"] == 20
+    assert len(evidence.notes) == 1
+    assert limit in evidence.notes[0] and "omitted" in evidence.notes[0]
+
+
+def test_exhaustion_between_job_pages_keeps_the_jobs_already_listed():
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/runs/10"):
+            return response(run(attempts=3))
+        if path.endswith("/attempts/1"):
+            return response(run())
+        assert path.endswith("/attempts/1/jobs") and "page" not in request.url.params
+        return response(
+            {"jobs": [job(20), job(21, "success")]},
+            headers={"Link": '<?page=2>; rel="next"'},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        evidence = GitHubClient(http, request_budget=3).collect(
+            Target("org/repo", "run", 10)
+        )
+    (attempt,) = evidence.runs[0].attempts
+    assert [(j.metadata["id"], j.log_status) for j in attempt.jobs] == [
+        (20, "unavailable"),
+        (21, "not_requested"),
+    ]
+    assert len(evidence.notes) == 1 and "request budget" in evidence.notes[0]
+
+
+def test_a_stopped_pr_collection_still_returns_known_run_metadata():
+    pr = {"number": 12, "head": {"sha": "head"}, "base": {"sha": "base"}}
+
+    def handler(request):
+        if request.url.path.endswith("/pulls/12"):
+            return response(pr)
+        assert request.url.path == f"{ROOT}/actions/runs"
+        return response({"workflow_runs": [run(id=10), run(id=11)]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        evidence = GitHubClient(http, request_budget=2).collect(
+            Target("org/repo", "pr", 12)
+        )
+    assert evidence.pull_request == pr
+    assert [(r.metadata["id"], r.attempts) for r in evidence.runs] == [
+        (10, []),
+        (11, []),
+    ]
+    assert len(evidence.notes) == 1 and "request budget" in evidence.notes[0]
+
+
+def test_a_missing_attempt_does_not_stop_other_attempts():
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/runs/10"):
+            return response(run(attempts=3))
+        if path.endswith("/attempts/1"):
+            return httpx.Response(404)
+        if path.endswith("/attempts/2"):
+            return response(run(attempts=2))
+        assert path.endswith(("/attempts/2/jobs", "/attempts/3/jobs"))
+        return response({"jobs": [job(20, "success")]})
+
+    evidence = collect(handler)
+    assert [attempt.number for attempt in evidence.runs[0].attempts] == [2, 3]
+    assert len(evidence.notes) == 1
+    assert "attempt 1" in evidence.notes[0] and "HTTP 404" in evidence.notes[0]
+
+
 def test_direct_attempt_collects_linked_pr_and_only_selected_attempt():
     pr = {"number": 12, "head": {"sha": "head"}, "base": {"sha": "base"}}
     responses = {

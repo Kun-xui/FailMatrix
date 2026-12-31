@@ -130,11 +130,17 @@ def ingest(
     history_error = None
     try:
         target = parse_target(url)
+        store = SQLiteStore(history_db) if save_history else None
+        if store is not None:
+            try:
+                store.preflight()
+            except HistoryError as error:
+                report_error(error)
         token = None if anonymous else github_token()
         redactor = Redactor(token)
         with httpx.Client(timeout=10) as http:
             github = GitHubClient(http, token)
-            if save_history:
+            if store is not None:
                 try:
                     repository = repository_record(
                         github.repository_metadata(target),
@@ -171,9 +177,9 @@ def ingest(
                 typer.echo(" ".join(note.split()), err=True)
     if history_error is not None:
         report_error(history_error)
-    if repository is not None:
+    if repository is not None and store is not None:
         try:
             records = tuple(project(evidence, classifications, redactor))
-            SQLiteStore(history_db).save(repository, records)
+            store.save(repository, records)
         except HistoryError as error:
             report_error(error)
